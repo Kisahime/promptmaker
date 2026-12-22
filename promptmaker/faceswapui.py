@@ -115,6 +115,12 @@ class FaceSwapPage:
         rc = Card("Swap")
         self.fs_prompt = QLineEdit(); self.fs_prompt.setPlaceholderText(tr("Scene / what to keep, e.g. adult woman, smiling, park, watercolor"))
         rc.add(self.fs_prompt)
+        self.fs_negative = QLineEdit(); self.fs_negative.setPlaceholderText(tr("Negative prompt (empty = use the main negative prompt)"))
+        self.fs_negative.setText(self.store.get("fs_negative", ""))
+        self.fs_negative.textChanged.connect(lambda t: self.store.set("fs_negative", t))
+        fromb = button("↧ From main", self.fs_neg_from_main, "ghost")
+        fromb.setToolTip(tr("Copy the main negative prompt into this box"))
+        rc.add(hrow(self.fs_negative, fromb))
         self.fs_model = QComboBox(); self.fs_model.setMinimumWidth(200)
         rc.add(hrow(label("Face model"), self.fs_model, button("⟳ Check models", self.fs_check, "ghost")))
         self.fs_weight = QDoubleSpinBox(); self.fs_weight.setRange(0.1, 1.5); self.fs_weight.setSingleStep(0.05); self.fs_weight.setValue(fs.WEIGHT)
@@ -499,7 +505,8 @@ class FaceSwapPage:
             raise ValueError(warn)
         swap = self.fs_mode.currentData() == "swap"
         prompt = self.fs_prompt.text().strip() or ("face, hair, detailed" if swap else "portrait of an adult person, detailed")
-        made = self.make_job(prompt, self._default_negative(), None, "faceswap")
+        negative = self.fs_negative_text()
+        made = self.make_job(prompt, negative, None, "faceswap")
         if not made:
             raise ValueError(tr("Set up Forge or ComfyUI in Settings first"))
         job, backend, wf = made
@@ -510,11 +517,20 @@ class FaceSwapPage:
                 raise ValueError(tr("Open a target image and mask the face + hair first"))
             mask = self.fs_canvas.mask_png()
         self._fs_swap_ctx = {"target": tgt, "mask": mask, "face": tuple(self.fs_target_face) if self.fs_target_face else None,
-                             "prompt": prompt, "opts": self.fs_blend_opts()} if swap else None
+                             "prompt": prompt, "negative": negative, "opts": self.fs_blend_opts()} if swap else None
         kind = fs.classify(model) or (info.get("type") or "plus_face")
         fs.apply_to_job(job, self.fs_face_png, model, kind, self.fs_weight.value(), self.fs_stop.value(), tgt, mask,
                         self.fs_denoise.value(), self.fs_feather.value())
         return job, backend, wf
+
+    def fs_negative_text(self):
+        """Face Swap's own negative prompt, or the main one when the box is empty."""
+        return self.fs_negative.text().strip() or self._default_negative()
+
+    def fs_neg_from_main(self):
+        text = self.negative.toPlainText().strip()
+        self.fs_negative.setText(text)
+        return text
 
     def fs_generate(self):
         if any(w is not None and w.isRunning() for w in (self._fs_worker, self._fs_blend_worker)):
@@ -548,7 +564,7 @@ class FaceSwapPage:
         self.fs_status.setText(tr("Blending…") if not o.get("harmonise") else tr("Harmonise pass (extra generation)…"))
         backend = wf = hjob = None
         if o.get("harmonise"):
-            made = self.make_job(ctx["prompt"], self._default_negative(), job.seed, "faceswap")
+            made = self.make_job(ctx["prompt"], ctx.get("negative", self.fs_negative_text()), job.seed, "faceswap")
             if made:
                 hjob, backend, wf = made
                 from .imagegen import png_size

@@ -127,4 +127,78 @@ def save_results(store, res, forge_url=FORGE_URL, comfy_url=COMFY_URL):
             store.set("img_backend", "a1111"); store.set("img_url:a1111", forge_url)
         elif res["comfyui"].get("found"):
             store.set("img_backend", "comfyui"); store.set("img_url:comfyui", comfy_url)
+    apply_detected_folders(store)
     return store.get("img_backend", "none")
+
+
+FORGE_FOLDER_CANDIDATES = (
+    r"C:\AI\sd-webui-forge-classic",
+    r"C:\AI\stable-diffusion-webui-forge",
+    r"C:\AI\forge",
+    r"C:\AI\stable-diffusion-webui",
+    os.path.expanduser("~/stable-diffusion-webui-forge"),
+    os.path.expanduser("~/sd-webui-forge-classic"),
+)
+
+COMFY_FOLDER_CANDIDATES = (
+    r"C:\AI\ComfyUI\ComfyUI_windows_portable\ComfyUI",
+    r"C:\AI\ComfyUI\ComfyUI_windows_portable",
+    r"C:\AI\ComfyUI_windows_portable\ComfyUI",
+    r"C:\AI\ComfyUI_windows_portable",
+    r"C:\AI\ComfyUI",
+    os.path.expanduser("~/ComfyUI"),
+)
+
+
+def _is_forge_folder(path):
+    return bool(path) and (
+        os.path.isdir(os.path.join(path, "models", "Lora"))
+        or os.path.isdir(os.path.join(path, "models", "Stable-diffusion"))
+        or os.path.isdir(os.path.join(path, "models"))
+    )
+
+
+def _is_comfy_folder(path):
+    return bool(path) and (
+        os.path.isdir(os.path.join(path, "models", "loras"))
+        or os.path.isdir(os.path.join(path, "models"))
+        or os.path.isdir(os.path.join(path, "ComfyUI", "models"))
+    )
+
+
+def detect_folders(forge_candidates=None, comfy_candidates=None):
+    """Read-only auto-detection of local Forge/A1111 and ComfyUI folders. Never raises."""
+    forge_dir = ""
+    for d in (FORGE_FOLDER_CANDIDATES if forge_candidates is None else forge_candidates):
+        try:
+            if _is_forge_folder(d):
+                forge_dir = d
+                break
+        except OSError:
+            continue
+    comfy_dir = ""
+    for d in (COMFY_FOLDER_CANDIDATES if comfy_candidates is None else comfy_candidates):
+        try:
+            if _is_comfy_folder(d):
+                comfy_dir = d
+                break
+        except OSError:
+            continue
+    return {"forge_dir": forge_dir, "comfy_dir": comfy_dir}
+
+
+def apply_detected_folders(store, detected=None):
+    """Fill empty forge_dir / comfy_dir in store from detected local folders without overwriting existing values."""
+    need_forge = not (store.get("forge_dir", "") or "").strip()
+    need_comfy = not (store.get("comfy_dir", "") or "").strip()
+    if not need_forge and not need_comfy:
+        return {"forge_dir": "", "comfy_dir": ""}
+    found = detect_folders() if detected is None else detected
+    applied = {"forge_dir": "", "comfy_dir": ""}
+    if need_forge and found.get("forge_dir"):
+        store.set("forge_dir", found["forge_dir"])
+        applied["forge_dir"] = found["forge_dir"]
+    if need_comfy and found.get("comfy_dir"):
+        store.set("comfy_dir", found["comfy_dir"])
+        applied["comfy_dir"] = found["comfy_dir"]
+    return applied

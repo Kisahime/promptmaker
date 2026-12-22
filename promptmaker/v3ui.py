@@ -105,15 +105,17 @@ class ScanWorker(QThread):
     done = Signal(list)
     failed = Signal(str)
 
-    def __init__(self, root, cache, client, preview_dir):
-        super().__init__(); self.root, self.cache, self.client, self.preview_dir, self._stop = root, cache, client, preview_dir, False
+    def __init__(self, root, cache, client, preview_dir, comfy_dir=""):
+        super().__init__()
+        self.root, self.cache, self.client, self.preview_dir, self.comfy_dir, self._stop = (
+            root, cache, client, preview_dir, comfy_dir, False)
 
     def stop(self):
         self._stop = True
 
     def run(self):
         try:
-            items = loras.scan(self.root)
+            items = loras.scan(self.root, comfy_dir=self.comfy_dir)
             loras.enrich(items, self.cache, self.client, self.progress.emit, lambda: self._stop)
             for it in items:
                 url = (it.get("info") or {}).get("preview")
@@ -472,6 +474,9 @@ class V3Pages:
         self.lora_root = QLineEdit(self.store.get("lora_root") or loras.DEFAULT_ROOT)
         top.add(hrow(label("Models folder"), self.lora_root, button("📂", self._lora_browse, "ghost"),
                      button("⟳ Scan", self.lora_scan, "primary")))
+        self.lora_comfy = QLineEdit(self.store.get("comfy_dir", ""))
+        self.lora_comfy.setPlaceholderText(tr("Optional: ComfyUI folder (scans models/loras & extra_model_paths.yaml)"))
+        top.add(hrow(label("ComfyUI folder"), self.lora_comfy, button("📂", self._lora_browse_comfy, "ghost")))
         self.lora_online = QCheckBox(tr("Look up on Civitai")); self.lora_online.setChecked(self.store.get("lora_online", True))
         self.lora_filter = QComboBox()
         for k, n in (("compat", "Compatible with target model"), ("all", "All")):
@@ -512,10 +517,18 @@ class V3Pages:
         if d:
             self.lora_root.setText(d)
 
+    def _lora_browse_comfy(self):
+        d = QFileDialog.getExistingDirectory(self, tr("Choose your ComfyUI folder"), self.lora_comfy.text())
+        if d:
+            self.lora_comfy.setText(d)
+
     def lora_scan(self):
         root = self.lora_root.text().strip()
+        comfy_dir = self.lora_comfy.text().strip() if hasattr(self, "lora_comfy") else self.store.get("comfy_dir", "")
         self.store.set("lora_root", root); self.store.set("lora_online", self.lora_online.isChecked())
-        if not any(loras.folders(root).values()):
+        if comfy_dir:
+            self.store.set("comfy_dir", comfy_dir)
+        if not any(loras.folders(root, comfy_dir=comfy_dir).values()):
             self.notify(tr("No Lora or embeddings folder found there"), error=True)
             self.lora_status.setText(tr("Expected") + f" {os.path.join(root, 'Lora')} " + tr("or") + f" {os.path.join(root, 'embeddings')}")
             return
@@ -523,7 +536,7 @@ class V3Pages:
         if self.lora_online.isChecked() and not os.environ.get("PROMPTMAKER_NO_NET"):
             client = self.civitai_client()
         self.lora_worker = ScanWorker(root, loras.Cache(self._lora_cache_path()), client,
-                                      os.path.join(self.data_dir, "cache", "lora_previews"))
+                                      os.path.join(self.data_dir, "cache", "lora_previews"), comfy_dir=comfy_dir)
         self.lora_bar.setVisible(True); self.lora_bar.setRange(0, 0)
         if self.lora_list.count() == 0:  # skeleton rows while scanning
             for _ in range(4):
@@ -539,6 +552,8 @@ class V3Pages:
         found = sum(1 for i in items if (i.get("info") or {}).get("found"))
         self.lora_status.setText(f"{len(items)} {tr('file(s)')} · {found} {tr('identified on Civitai')}")
         self.lora_render()
+        if hasattr(self, "_refresh_lora_pickers"):
+            self._refresh_lora_pickers()
 
     def lora_render(self, *_):
         if not hasattr(self, "lora_list"):
@@ -555,7 +570,8 @@ class V3Pages:
             if q and q not in hay:
                 continue
             mark = {True: "✅", False: "⛔", None: "❔"}[comp]
-            text = f"{mark} {info.get('name') or it['name']}  ·  {it['kind']}" + (f" · {info['base_model']}" if info.get("base_model") else "")
+            src = f" · [{it['source']}]" if it.get("source") else ""
+            text = f"{mark} {info.get('name') or it['name']}  ·  {it['kind']}" + (f" · {info['base_model']}" if info.get("base_model") else "") + src
             li = QListWidgetItem(text)
             if it.get("preview_file"):
                 li.setIcon(QIcon(_pix(it["preview_file"], 56)))

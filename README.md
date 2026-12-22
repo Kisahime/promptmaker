@@ -8,9 +8,9 @@ Everything runs on your own computer by default, and nothing is downloaded witho
 
 **What you can do with it:**
 
-- **Write better prompts**: 800 presets, plain-words ideas, a chat with a local LLM, scoring, wildcards and A/B comparisons.
+- **Write better prompts**: 800 presets, plain-words ideas, a chat with a local LLM, inline LoRA picker, scoring, wildcards, A/B comparisons and X/Y/Z grids.
 - **Generate images**: send prompts straight to **Forge / AUTOMATIC1111** or **ComfyUI**, with an automatic generate, check and refine loop, inpainting, regional prompts, a pose sketcher and Live sketch.
-- **Turn images back into prompts**, and import checkpoint-specific guidance from **Civitai**.
+- **Turn images back into prompts**, drag-and-drop Forge/ComfyUI PNGs for one-click **Remix**, and import checkpoint-specific guidance from **Civitai**.
 - **Creative tools**: Face Swap, Wallpaper mode, Characters, Storyboards & comics, and a Video maker that turns a story into a finished MP4 with Wan2GP.
 - **Runs on modest hardware**: built and tested on an 8 GB GPU.
 
@@ -19,6 +19,8 @@ Everything runs on your own computer by default, and nothing is downloaded witho
 <details>
 <summary><b>Version history</b> (click to expand)</summary>
 
+- **Version 7.0** brings full **ComfyUI parity** (`<lora:name:weight>` tags, LoRA tab scanning with `extra_model_paths.yaml`, `UpscaleModelLoader` & img2img upscale, workflow validator), an **inline LoRA picker**, **image generation preflight**, an **X/Y/Z comparison grid**, **drag-and-drop PNG metadata import & Remix**, Face Swap negative prompts, and Forge upscaler name mapping.
+- **Version 6.5** added **ADetailer** (Forge) and **FaceDetailer** (ComfyUI Impact Pack), **Start Forge / Start ComfyUI** launcher buttons, and Face Swap background removal.
 - **Version 6.0** expands the Video maker's animation: pick which local **Wan2GP model preset** animates your scenes, add one optional **creative LoRA** with its own strength, set **project defaults with per-scene overrides**, and get a **preflight** that names missing files before a job starts and never downloads anything.
 - **Version 5.3** added the **Video maker**: an idea or story (plus an optional song) becomes AI-planned scenes, stills, Wan2GP clips and a finished MP4, all locally.
 - **Version 5.2** added **Wallpaper mode**: exact-size desktop and phone wallpapers with icon-safe composition.
@@ -31,7 +33,7 @@ See the [Changelog](CHANGELOG.md) for every release.
 
 </details>
 
-**Latest release:** [v6.5.0](https://github.com/Kisahime/promptmaker/releases/tag/v6.5.0) · [Changelog](CHANGELOG.md)
+**Latest release:** [v7.0.0](https://github.com/Kisahime/promptmaker/releases/tag/v7.0.0) · [Changelog](CHANGELOG.md)
 
 ![Create page](docs/screenshots/create.png)
 

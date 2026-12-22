@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [7.0.0] - 2026-12-22
+
+### Added
+- **ComfyUI `<lora:name:weight>` prompt tags**: prompts can use `<lora:name>`, `<lora:name:weight>`, or `<lora:name:model_weight:clip_weight>` with ComfyUI. Tags are stripped cleanly from the prompt text, matched against ComfyUI's installed LoRAs (ignoring case, extensions and subfolders), and wired as chained `LoraLoader` / `LoraLoaderModelOnly` nodes across SDXL, FLUX, MOSS, hires, reference, face swap, ControlNet, regions and FaceDetailer workflows.
+- **Full ComfyUI parity**:
+  - The **LoRAs** tab now scans ComfyUI's `models/loras` folder and any LoRA paths declared in `extra_model_paths.yaml` alongside Forge's `models/Lora` and `LyCORIS`.
+  - **ComfyUI model & img2img upscale**: lists installed `UpscaleModelLoader` models and supports both pure model upscaling (`denoise = 0`) and img2img upscaling with a second sampling pass.
+  - **Workflow validator** (**Settings -> Image generation -> ✓ Validate**): inspects custom ComfyUI workflow JSONs for missing placeholders, structural issues and missing custom nodes before running.
+- **Inline LoRA picker** (`LoraPickerBar`) in **Create** and **Builder**: pick installed LoRAs with strength sliders, one-click trigger-word insertion from cached metadata, and warnings for missing LoRAs or model-family mismatches.
+- **Image generation preflight** (**✓ Check** in Create and automatic pre-queue check): validates checkpoint, LoRAs, custom-node samplers/schedulers (such as RES4LYF) and FaceDetailer/Impact Pack availability up front before queueing.
+- **X/Y/Z Comparison Grid** (**A/B Test -> ⊞ X/Y/Z Grid…**): sweep LoRA weight, CFG, steps, sampler, scheduler, seed or checkpoint across X, Y and optional Z axes using a fixed seed, queue all cells cleanly, and render labelled PNG contact sheets straight into the Gallery.
+- **Drag-and-drop PNG metadata import & one-click Remix**: drop any Forge/A1111, ComfyUI or PromptMaker PNG onto the window (or click **📥 Import PNG…** in Create or **🎛 Remix** in Gallery) to load its prompt, negative prompt, LoRAs, seed, steps, CFG, sampler, scheduler, aspect ratio and matching checkpoint straight into Create.
+- **Face Swap negative prompt**: dedicated negative prompt field for Face Swap jobs.
+- **First-run folder auto-detection**: automatically detects local Forge and ComfyUI folders when `forge_dir` / `comfy_dir` are unset, without overwriting existing settings.
+- German and Spanish translations for all 7.0 strings.
+
+### Fixed
+- **Forge upscaler name mapping**: maps legacy A1111 upscaler names (such as `R-ESRGAN 4x+ Anime6B`) to Forge Classic file names (`RealESRGAN_x4plus_anime_6B`) and avoids invalid fallbacks.
+
 ## [6.5.0] - 2026-11-10
 
 ### Added

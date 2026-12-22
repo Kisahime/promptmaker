@@ -16,8 +16,8 @@ from PySide6.QtWidgets import (
     QSplitter, QStackedWidget, QSlider, QFrame, QLabel, QProgressBar, QDoubleSpinBox, QTextBrowser, QVBoxLayout, QWidget,
 )
 
-from . import (__version__, abtest, builder, civitai, community, i18n, imagegen, ollama, paths, profiles, providers, scoring,
-               theme, updates)
+from . import (__version__, abtest, builder, civitai, comfycheck, community, firstrun, i18n, imagegen, imgpreflight,
+               lorapicker, loras, ollama, paths, pngmeta, profiles, providers, scoring, theme, updates, xyzgrid)
 from .gallery import Gallery
 from .i18n import tr
 from .keystore import KeyStore
@@ -115,6 +115,12 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         self.setWindowIcon(app_icon())
         self.resize(1440, 900)
         self.setMinimumSize(1100, 700)
+        self.setAcceptDrops(True)
+        if (not self.store.get("setup_done")
+                and not os.environ.get("PROMPTMAKER_NO_TOUR")
+                and not os.environ.get("PROMPTMAKER_NO_SETUP")
+                and not os.environ.get("PROMPTMAKER_NO_AUTODETECT")):
+            firstrun.apply_detected_folders(self.store)
 
         root = QWidget(); root.setObjectName("root")
         h = QHBoxLayout(root); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(0)
@@ -212,6 +218,8 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
             self.wp_update_plan()
         if hasattr(self, "vm_update_facelock_warning"):  # 5.3: face lock warning follows the target model
             self.vm_update_facelock_warning()
+        if hasattr(self, "_refresh_lora_pickers"):
+            self._refresh_lora_pickers()
         self.mj_box.setVisible(p.get("param_style") == "midjourney")
         neg_ok = p.get("negative") != "unsupported" or p.get("family") in ("OpenAI", "Google")
         self.neg_hint.setText({"unsupported": "No negative prompt for this model" + (
@@ -385,6 +393,8 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         self.c_prompt = QPlainTextEdit(); f2 = QFont(); f2.setPointSize(11); self.c_prompt.setFont(f2)
         self.c_prompt.setMinimumHeight(80)
         res.add(self.c_prompt, 2)
+        self.c_lora_picker = lorapicker.LoraPickerBar(self.c_prompt)
+        res.add(self.c_lora_picker)
         self.c_neg_lbl = label("Negative prompt", "h2"); res.add(self.c_neg_lbl)
         self.c_neg = QPlainTextEdit(); self.c_neg.setFixedHeight(54); res.add(self.c_neg)
         self.c_settings = label("", "hint", wrap=True); self.c_settings.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -394,6 +404,9 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
                       self.c_prompt.toPlainText(), self.c_neg.toPlainText()), "primary"),
                   self.ai_btn("⟳ Regenerate", self.create_generate), button("Copy negative", self.c_copy_neg),
                   self._char_btn("create"), button("💬 Refine in chat", self.c_refine), button("↩ Load into Builder", self.c_to_builder),
+                  button("✓ Check", lambda: self.preflight_check(self.c_prompt.toPlainText(), self.c_neg.toPlainText()),
+                         "ghost", "Run image generation preflight checks"),
+                  button("📥 Import PNG…", self._create_import_png, "ghost", "Import prompt and settings from a PNG image"),
                   button("📊 Score", self.c_score), button("🕘 Save to history", self.c_hist), button("⭐ Favourite", self.c_fav)):
             fl.addWidget(b)
         res.add(acts)
@@ -693,6 +706,8 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         self.extra = QLineEdit(); self.extra.setPlaceholderText("Extra details, e.g. 'wearing a red scarf'")
         self.extra.textChanged.connect(self.update_preview)
         right.add(self.extra)
+        self.b_lora_picker = lorapicker.LoraPickerBar(self.extra)
+        right.add(self.b_lora_picker)
         right.add(hrow(label("Prompt", "h2"), None, self._score_badge()))
         self.preview = QPlainTextEdit(); self.preview.setReadOnly(True)
         f = QFont(); f.setPointSize(11); self.preview.setFont(f)
@@ -1725,12 +1740,64 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         if not backend:
             self.notify(tr("Set up ComfyUI or Forge/A1111 in Settings first"), error=True); self.go("Settings"); return None
         job, backend, wf = self.make_job(prompt, negative, seed, tag)
+        pf = self._local_preflight(job, backend, wf)
         self.genq.add(job, backend, wf)
         self.queue_jobs.append(job)
         self._render_queue()
         if not quiet:
-            self.notify(tr("Queued for generation") + f" · seed {job.seed}")
+            notes = pf["blockers"] + pf["warnings"]
+            if notes:
+                self.notify(tr("Queued for generation") + f" · seed {job.seed} · ⚠️ " + "; ".join(notes[:2]),
+                            error=bool(pf["blockers"]))
+            else:
+                self.notify(tr("Queued for generation") + f" · seed {job.seed}")
         return job
+
+    def _local_preflight(self, job, backend, wf, probe_live=False):
+        cache = loras.Cache(self._lora_cache_path()) if hasattr(self, "_lora_cache_path") else None
+        items = getattr(self, "lora_items", None) or []
+        fam = getattr(job, "profile_base", "") or (self.profile.get("family", "") if hasattr(self, "profile") else "")
+        return imgpreflight.check_job(job, backend=backend, workflow=wf, cache=cache, lora_items=items,
+                                      target_family=fam, probe_live=probe_live)
+
+    def preflight_check(self, prompt, negative=""):
+        prompt = (prompt or "").strip()
+        if not prompt:
+            self.notify(tr("Nothing to check yet"), error=True); return None
+        made = self.make_job(prompt, negative)
+        if not made:
+            self.notify(tr("Set up ComfyUI or Forge/A1111 in Settings first"), error=True); return None
+        job, backend, wf = made
+        pf = self._local_preflight(job, backend, wf, probe_live=not os.environ.get("PROMPTMAKER_NO_NET"))
+        lines = [pf["summary"]]
+        for b in pf["blockers"]:
+            lines.append("❌ " + b)
+        for w in pf["warnings"]:
+            lines.append("⚠️ " + w)
+        for i in pf["info"]:
+            lines.append("ℹ️ " + i)
+        msg = "\n".join(lines)
+        if os.environ.get("PROMPTMAKER_NO_DIALOGS"):
+            self.notify(pf["summary"], error=not pf["ok"])
+        else:
+            QMessageBox.information(self, tr("Generation preflight"), msg)
+        return pf
+
+    def _refresh_lora_pickers(self):
+        items = getattr(self, "lora_items", None) or []
+        if not items and hasattr(self, "store"):
+            root = self.store.get("lora_root") or ""
+            comfy_dir = self.store.get("comfy_dir", "")
+            if root or comfy_dir:
+                try:
+                    items = loras.scan(root or None, comfy_dir=comfy_dir)
+                except OSError:
+                    items = []
+        for attr in ("c_lora_picker", "b_lora_picker"):
+            pk = getattr(self, attr, None)
+            if pk is not None:
+                pk.set_items(items)
+                pk.set_context(profile=getattr(self, "profile", None), profiles=getattr(self, "profiles", None))
 
     def _render_queue(self):
         if not hasattr(self, "queue_list"):
@@ -1776,6 +1843,8 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         job.state, job.error = "failed", err
         self.gen_status.setText("⚠️ " + err[:160]); self.gen_bar.setRange(0, 100); self.gen_bar.setValue(0)
         self._render_queue()
+        for cb in getattr(self, "_job_fail_callbacks", {}).pop(job.id, []):
+            cb(job, err)
         if err.startswith(imagegen.API_DISABLED):
             self.show_api_disabled(err)
         elif err != "Cancelled":
@@ -1814,7 +1883,7 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         right.add(self.gal_preview, 2)
         self.gal_meta = QTextBrowser(); right.add(self.gal_meta, 1)
         right.add(hrow(button("🔍 Open full size", self._gal_open), button("📋 Copy prompt", self._gal_copy),
-                       button("♻ Reuse prompt", self._gal_reuse, "primary")))
+                       button("🎛 Remix", self._gal_remix, "primary"), button("♻ Reuse prompt", self._gal_reuse)))
         right.add(hrow(button("🖌 Inpaint this", lambda: self.gal_inpaint()), button("👁 Use as reference", lambda: self.gal_reference()),
                        button("🔍 Regenerate with hires", lambda: self.gal_hires()), button("⤢ Upscale…", lambda: self.gal_upscale())))
         right.add(hrow(button("🎲 Same seed again", self._gal_regen), button("⛶ Viewer", lambda: self.gal_view()), button("📂 Folder", lambda: QDesktopServices.openUrl(
@@ -1872,6 +1941,110 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         _, m = self._gal_cur()
         if m.get("prompt"):
             self.set_work(m["prompt"], "from Gallery"); self.go("Refine")
+
+    def _gal_remix(self):
+        p, m = self._gal_cur()
+        meta = pngmeta.parse_image_metadata(p) if p else None
+        if not meta and m and m.get("prompt"):
+            meta = pngmeta._normalize_promptmaker_meta(m)
+        if not meta:
+            self.notify(tr("No generation metadata found in PNG"), error=True)
+            return
+        self.import_png_metadata(meta)
+
+    def _create_import_png(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("Import PNG metadata"), "", "PNG Images (*.png)")
+        if path:
+            self.import_png_metadata(path)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            for u in e.mimeData().urls():
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(".png"):
+                    e.acceptProposedAction()
+                    return
+        super().dragEnterEvent(e)
+
+    def dropEvent(self, e):
+        if e.mimeData().hasUrls():
+            for u in e.mimeData().urls():
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(".png"):
+                    e.acceptProposedAction()
+                    self.import_png_metadata(u.toLocalFile())
+                    return
+        super().dropEvent(e)
+
+    def import_png_metadata(self, source):
+        """7.0: Load prompt, negative, LoRAs, seed, steps, CFG, sampler, scheduler, size and checkpoint into Create."""
+        meta = source if isinstance(source, dict) else pngmeta.parse_image_metadata(source)
+        if not meta or not (meta.get("prompt") or meta.get("seed") is not None):
+            self.notify(tr("No generation metadata found in PNG"), error=True)
+            return False
+
+        prompt = str(meta.get("prompt") or "")
+        for lname, mw, cw in (meta.get("loras") or []):
+            prompt = lorapicker.upsert_lora_tag(prompt, lname, mw, cw)
+        if hasattr(self, "c_prompt"):
+            self.c_prompt.setPlainText(prompt)
+        neg = str(meta.get("negative") or "")
+        if hasattr(self, "c_neg"):
+            self.c_neg.setPlainText(neg)
+        if hasattr(self, "negative") and neg:
+            self.negative.setPlainText(neg)
+
+        upd = {}
+        if meta.get("steps") is not None and hasattr(self, "img_steps"):
+            self.img_steps.setValue(max(0, min(150, int(meta["steps"]))))
+            upd["steps"] = int(meta["steps"])
+        if meta.get("cfg") is not None and hasattr(self, "img_cfg"):
+            self.img_cfg.setValue(max(0.0, min(30.0, float(meta["cfg"]))))
+            upd["cfg"] = float(meta["cfg"])
+        if meta.get("sampler") and hasattr(self, "img_sampler"):
+            self.img_sampler.setCurrentText(str(meta["sampler"]))
+            upd["sampler"] = str(meta["sampler"])
+        if meta.get("scheduler") and hasattr(self, "img_scheduler"):
+            self.img_scheduler.setCurrentText(str(meta["scheduler"]))
+            upd["scheduler"] = str(meta["scheduler"])
+        if upd and hasattr(self, "save_profile_image"):
+            self.save_profile_image(**upd)
+
+        w, h = meta.get("width"), meta.get("height")
+        if w and h and hasattr(self, "aspect"):
+            target_ratio = float(w) / max(1.0, float(h))
+            best_idx, best_diff = None, 1e9
+            for i in range(self.aspect.count()):
+                txt = self.aspect.itemText(i)
+                m_ar = re.search(r"(\d+)\s*:\s*(\d+)", txt)
+                if m_ar:
+                    r = float(m_ar.group(1)) / max(1.0, float(m_ar.group(2)))
+                    if abs(r - target_ratio) < best_diff:
+                        best_diff = abs(r - target_ratio)
+                        best_idx = i
+            if best_idx is not None:
+                self.aspect.setCurrentIndex(best_idx)
+
+        ckpt = (meta.get("checkpoint") or "").strip()
+        if ckpt and hasattr(self, "img_ckpt"):
+            avail = getattr(self.img_ckpt, "items", None) or [self.img_ckpt.itemText(i) for i in range(self.img_ckpt.count())]
+            low = os.path.splitext(os.path.basename(ckpt))[0].lower()
+            match = next((x for x in avail if x and (x == ckpt or os.path.splitext(os.path.basename(x))[0].lower() == low)), None)
+            if match:
+                self.set_checkpoint(match)
+
+        self._remix_seed = meta.get("seed")
+        self.go("Create")
+        bits = []
+        if meta.get("seed") is not None:
+            bits.append(f"seed {meta['seed']}")
+        if meta.get("steps") is not None:
+            bits.append(f"{meta['steps']} steps")
+        if meta.get("cfg") is not None:
+            bits.append(f"CFG {meta['cfg']:g}")
+        if meta.get("loras"):
+            bits.append(f"{len(meta['loras'])} LoRA(s)")
+        src = meta.get("source") or "PNG"
+        self.notify(tr("Imported metadata from") + f" {src}" + (f" ({', '.join(bits)})" if bits else ""))
+        return True
 
     def _gal_regen(self):
         _, m = self._gal_cur()
@@ -2014,7 +2187,8 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         self.ab_seed = QSpinBox(); self.ab_seed.setRange(0, 2**31 - 1); self.ab_seed.setSpecialValueText("random seed")
         self.ab_summary = label("", "muted", wrap=True)
         bar.add(hrow(button("⚖ Compare", self.ab_compare, "primary"), self.ai_btn("🧠 AI scores", self.ab_ai),
-                     button("🖼 Generate both (same seed)", self.ab_generate), label("Seed"), self.ab_seed, None, self.ab_summary))
+                     button("🖼 Generate both (same seed)", self.ab_generate), button("⊞ X/Y/Z Grid…", self.open_xyz_grid),
+                     label("Seed"), self.ab_seed, None, self.ab_summary))
         v.addWidget(bar)
         return w
 
@@ -2078,6 +2252,13 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         if t:
             self.store.add_history(t, self.profile["name"], f"A/B winner ({side})")
             self.notify(f"{side} saved to history as the winner")
+
+    def open_xyz_grid(self):
+        dlg = xyzgrid.XyzGridDialog.create(self)
+        self._xyz_dlg = dlg
+        if not os.environ.get("PROMPTMAKER_NO_DIALOGS"):
+            dlg.show(); dlg.raise_()
+        return dlg
 
     # ------------------------------------------------------------------ Community
     def _community_page(self):
@@ -2226,7 +2407,9 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         self.img_ckpt.currentTextChanged.connect(lambda _t: self.set_checkpoint(self.img_ckpt.name(), self.img_ckpt, self._settings_ckpt_key()))
         self._ckpt_combos_list().append(self.img_ckpt)
         self.wf_row = QWidget(); wl = QVBoxLayout(self.wf_row); wl.setContentsMargins(0, 0, 0, 0)
-        wl.addLayout(_frow("Workflow", self.img_wf))
+        wl.addLayout(_frow("Workflow", self.img_wf,
+                           button("✓ Validate", self._validate_comfy_wf, "ghost",
+                                  "Inspect workflow for missing nodes, broken links, or placeholders")))
         self.img_slg = QCheckBox(tr("Skip layer guidance (MOSS – crisper photoreal, can overblow anime)"))
         self.img_slg.toggled.connect(lambda on: self.store.set(f"img_slg:{self.img_wf.currentText()}", bool(on)))
         wl.addLayout(wrap_check(self.img_slg))
@@ -2257,7 +2440,7 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
         self.hr_up.addItem(self.store.get("hr_upscaler", "Latent"))
         im.add(self.hr_on)
         im.add(_frow("Upscale", self.hr_scale, None)); im.add(_frow("Hires steps", self.hr_steps, None))
-        im.add(_frow("Upscaler", self.hr_up, button("⟳", self._hr_upscalers, "ghost", "Load upscalers from Forge")))
+        im.add(_frow("Upscaler", self.hr_up, button("⟳", self._hr_upscalers, "ghost", "Load upscalers from Forge / ComfyUI")))
         im.add(_frow("Denoise", self.hr_denoise, None))
         im.add(label("Hires denoise 0.3–0.5 keeps the picture, higher adds detail but can change it", "hint", wrap=True))
         # 6.1: ADetailer (Forge extension): detect faces / hands after each image and redraw them at full detail
@@ -2460,16 +2643,49 @@ class MainWindow(QolPages, Shell415, VideoMakerPage, CivitaiBrowserPage, Wallpap
 
     def _hr_upscalers(self):
         b = self.image_backend()
-        if not isinstance(b, imagegen.A1111):
-            self.notify(tr("The upscaler list is Forge-only – ComfyUI hires fix uses a latent upscale + second pass"), error=True); return None
+        if not isinstance(b, (imagegen.A1111, imagegen.ComfyUI)):
+            self.notify(tr("Set up ComfyUI or Forge/A1111 in Settings first"), error=True); return None
         cur = self.hr_up.currentText()
-        wk = CallWorker(b.upscalers)
+        fn = (lambda: b.upscalers(refresh=True)) if isinstance(b, imagegen.ComfyUI) else b.upscalers
+        wk = CallWorker(fn)
 
         def done(names):
             self.hr_up.clear(); self.hr_up.addItems(names)
-            i = self.hr_up.findText(cur); self.hr_up.setCurrentIndex(max(0, i))
+            i = self.hr_up.findText(imagegen.resolve_upscaler(cur, names, "Latent")); self.hr_up.setCurrentIndex(max(0, i))
         wk.ok.connect(done); self._keep(wk); wk.start()
         return wk
+
+    def _validate_comfy_wf(self):
+        name = self.img_wf.currentText()
+        p = imagegen.list_workflows(os.path.join(self.data_dir, "workflows")).get(name)
+        if not p:
+            self.notify(tr("No workflow selected"), error=True); return None
+        try:
+            wf, _meta = imagegen.load_workflow(p)
+        except (OSError, ValueError) as e:
+            self.notify(f"Invalid workflow: {e}", error=True); return None
+        obj_info = None
+        b = self.image_backend()
+        if isinstance(b, imagegen.ComfyUI) and not os.environ.get("PROMPTMAKER_NO_NET"):
+            try:
+                obj_info = imagegen._http(b.url + "/object_info", timeout=8)
+            except imagegen.BackendError:
+                obj_info = None
+        rep = comfycheck.inspect_comfy_workflow(wf, object_info=obj_info)
+        lines = [f"{name}: {rep['summary']}"]
+        if obj_info is None:
+            lines.append("(Offline structural check – ComfyUI not queried)")
+        for e in rep["errors"]:
+            lines.append("❌ " + e)
+        for w in rep["warnings"]:
+            lines.append("⚠️ " + w)
+        if rep["placeholders"]:
+            lines.append("Placeholders: " + ", ".join("{{" + x + "}}" for x in rep["placeholders"]))
+        if os.environ.get("PROMPTMAKER_NO_DIALOGS"):
+            self.notify(rep["summary"], error=not rep["ok"])
+        else:
+            QMessageBox.information(self, tr("ComfyUI workflow validation"), "\n".join(lines))
+        return rep
 
     def _img_wf_changed(self, name, reload=True):
         """5.2: show the SLG toggle only for workflows that have it; reload the model list (UNET vs checkpoints)."""

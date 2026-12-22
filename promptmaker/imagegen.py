@@ -106,10 +106,107 @@ def comfy_names(sampler, scheduler):
     return smp, sch
 
 
-def comfy_upscale_workflow(name, scale):
-    return {"1": {"class_type": "LoadImage", "inputs": {"image": name}},
-            "2": {"class_type": "ImageScaleBy", "inputs": {"image": ["1", 0], "upscale_method": "lanczos", "scale_by": float(scale)}},
-            "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "PromptMaker_upscale"}}}
+_NON_MODEL_UPSCALERS = {"", "none", "latent", "lanczos", "nearest"}
+
+
+def _is_model_upscaler(upscaler):
+    s = str(upscaler or "").strip()
+    return bool(s) and s.lower() not in _NON_MODEL_UPSCALERS and not s.lower().startswith("latent")
+
+
+def _find_vae_source(wf):
+    """Locate a [node_id, slot] VAE output in a ComfyUI workflow."""
+    for n in wf.values():
+        if isinstance(n, dict) and n.get("class_type") == "VAEDecode":
+            ref = (n.get("inputs") or {}).get("vae")
+            if isinstance(ref, list) and len(ref) == 2:
+                return list(ref)
+    for nid, n in wf.items():
+        if not isinstance(n, dict):
+            continue
+        cls = n.get("class_type")
+        if cls == "VAELoader":
+            return [nid, 0]
+        if cls in ("CheckpointLoaderSimple", "CheckpointLoader"):
+            return [nid, 2]
+    return None
+
+
+def comfy_upscale_workflow(name, scale=1.5, upscaler=None, denoise=0.0, vals=None, base_workflow=None):
+    """Build a ComfyUI upscale workflow (pure or img2img, with optional UpscaleModelLoader).
+
+    Backwards-compatible with 2-arg comfy_upscale_workflow(name, scale).
+    """
+    use_model = _is_model_upscaler(upscaler)
+    dn = float(denoise or 0.0)
+    target_w = int(vals["width"]) if isinstance(vals, dict) and vals.get("width") else 0
+    target_h = int(vals["height"]) if isinstance(vals, dict) and vals.get("height") else 0
+
+    if dn <= 0.0:
+        if not use_model:
+            return {
+                "1": {"class_type": "LoadImage", "inputs": {"image": name}},
+                "2": {"class_type": "ImageScaleBy", "inputs": {"image": ["1", 0], "upscale_method": "lanczos", "scale_by": float(scale)}},
+                "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "PromptMaker_upscale"}},
+            }
+        wf = {
+            "1": {"class_type": "LoadImage", "inputs": {"image": name}},
+            "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": str(upscaler)}},
+            "3": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["2", 0], "image": ["1", 0]}},
+        }
+        img_out = ["3", 0]
+        if target_w > 0 and target_h > 0:
+            wf["4"] = {"class_type": "ImageScale", "inputs": {
+                "image": ["3", 0], "upscale_method": "lanczos", "width": target_w, "height": target_h, "crop": "disabled"}}
+            img_out = ["4", 0]
+        wf["5"] = {"class_type": "SaveImage", "inputs": {"images": img_out, "filename_prefix": "PromptMaker_upscale"}}
+        return wf
+
+    # img2img upscale (denoise > 0): splice LoadImage -> upscale -> VAEEncode into base_workflow's KSampler
+    if not isinstance(base_workflow, dict) or not base_workflow:
+        raise BackendError("ComfyUI img2img upscale needs a base workflow with KSampler and VAE (or set denoise to 0 for Pure upscale)")
+    wf = copy.deepcopy(base_workflow)
+    ks_id = next((k for k, n in wf.items() if isinstance(n, dict) and n.get("class_type") in ("KSampler", "KSamplerAdvanced")), None)
+    vae_ref = _find_vae_source(wf)
+    if not ks_id or not vae_ref:
+        raise BackendError("ComfyUI img2img upscale needs a workflow with KSampler and VAE (or set denoise to 0 for Pure upscale)")
+
+    old_lat = (wf[ks_id].get("inputs") or {}).get("latent_image")
+    wf["pm_up_load"] = {"class_type": "LoadImage", "inputs": {"image": name}}
+    if use_model:
+        wf["pm_up_loader"] = {"class_type": "UpscaleModelLoader", "inputs": {"model_name": str(upscaler)}}
+        wf["pm_up_model"] = {"class_type": "ImageUpscaleWithModel", "inputs": {
+            "upscale_model": ["pm_up_loader", 0], "image": ["pm_up_load", 0]}}
+        if target_w > 0 and target_h > 0:
+            wf["pm_up_scale"] = {"class_type": "ImageScale", "inputs": {
+                "image": ["pm_up_model", 0], "upscale_method": "lanczos", "width": target_w, "height": target_h, "crop": "disabled"}}
+            img_out = ["pm_up_scale", 0]
+        else:
+            img_out = ["pm_up_model", 0]
+    else:
+        wf["pm_up_scale"] = {"class_type": "ImageScaleBy", "inputs": {
+            "image": ["pm_up_load", 0], "upscale_method": "lanczos", "scale_by": float(scale)}}
+        img_out = ["pm_up_scale", 0]
+
+    wf["pm_up_enc"] = {"class_type": "VAEEncode", "inputs": {"pixels": img_out, "vae": vae_ref}}
+    wf[ks_id]["inputs"]["latent_image"] = ["pm_up_enc", 0]
+    wf[ks_id]["inputs"]["denoise"] = dn
+
+    # Prune orphaned Empty*LatentImage node if nothing else references it
+    if isinstance(old_lat, list) and old_lat and old_lat[0] in wf:
+        old_id = old_lat[0]
+        if wf[old_id].get("class_type", "").startswith("Empty") and "Latent" in wf[old_id].get("class_type", ""):
+            still_used = any(
+                isinstance(v, list) and len(v) == 2 and v[0] == old_id
+                for k, n in wf.items() if k != old_id and isinstance(n, dict)
+                for v in (n.get("inputs") or {}).values()
+            )
+            if not still_used:
+                wf.pop(old_id, None)
+
+    if isinstance(vals, dict) and vals:
+        wf = inject(wf, vals)
+    return wf
 
 
 def new_seed():
@@ -206,6 +303,189 @@ AD_DEFAULT_MODELS = (AD_FACE, "face_yolov8n.pt", AD_HAND, "person_yolov8n-seg.pt
 AD_MAX_PASSES = 2
 AD_PASS_DEFAULTS = {"ad_denoising_strength": 0.4, "ad_confidence": 0.3, "ad_inpaint_only_masked": True, "ad_inpaint_only_masked_padding": 32}
 _AD_CACHE = {}  # Forge URL -> detector model names
+_UP_CACHE = {}  # Forge URL -> upscaler names (latent modes + installed upscalers)
+
+# Old A1111 built-in names -> the model file names newer Forge builds (Classic / Neo) list instead.
+UPSCALER_ALIASES = {
+    "R-ESRGAN 4x+ Anime6B": "RealESRGAN_x4plus_anime_6B",
+    "R-ESRGAN 4x+": "RealESRGAN_x4plus",
+    "R-ESRGAN 2x+": "RealESRGAN_x2plus",
+    "R-ESRGAN General 4xV3": "realesr-general-x4v3",
+    "R-ESRGAN General WDN 4xV3": "realesr-general-wdn-x4v3",
+    "R-ESRGAN AnimeVideo": "realesr-animevideov3",
+    "ESRGAN_4x": "ESRGAN",
+}
+
+
+def _upkey(name):
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def resolve_upscaler(name, available, fallback=None):
+    """Map a saved upscaler name onto one the backend really has.
+    Exact match, then the old/new alias (both ways), then a loose match ignoring case and punctuation,
+    then `fallback` (if available), then the first non-latent upscaler. Unknown list -> name unchanged."""
+    avail = [a for a in (available or []) if a and a != "None"]
+    if not name or not avail or name in avail:
+        return name
+    keys = {_upkey(a): a for a in avail}
+    cands = [name, UPSCALER_ALIASES.get(name, "")]
+    cands += [old for old, new in UPSCALER_ALIASES.items() if _upkey(new) == _upkey(name)]
+    for c in cands:
+        if c and _upkey(c) in keys:
+            return keys[_upkey(c)]
+    if fallback and fallback in avail:
+        return fallback
+    real = [a for a in avail if not a.startswith("Latent") and a not in ("Lanczos", "Nearest")]
+    return (real or avail)[0]
+
+
+_LORA_TAG = re.compile(r"<\s*lora\s*:([^<>]+?)>", re.I)
+LORA_EXTS = (".safetensors", ".pt", ".ckpt", ".bin", ".pth")
+
+
+def _num(x, default):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+
+def extract_loras(prompt):
+    """Pull A1111-style <lora:name[:model_weight[:clip_weight]]> tags out of a prompt.
+    Returns (clean_prompt, [(name, model_weight, clip_weight), ...]); stray commas / spaces left behind are tidied."""
+    if not prompt or "<" not in prompt:
+        return prompt, []
+    loras = []
+
+    def take(m):
+        parts = [x.strip() for x in m.group(1).split(":")]
+        # a Windows drive-less path can't contain ':', so extra fields are weights; non-numeric ones belong to the name
+        nums = []
+        while len(parts) > 1 and len(nums) < 2:
+            try:
+                nums.insert(0, float(parts[-1]))
+                parts.pop()
+            except ValueError:
+                break
+        name = ":".join(parts).strip()
+        if name:
+            mw = nums[0] if nums else 1.0
+            cw = nums[1] if len(nums) > 1 else mw
+            loras.append((name, mw, cw))
+        return "\x00"
+
+    s = _LORA_TAG.sub(take, prompt)
+    if not loras:
+        return prompt, []
+    s = re.sub(r"[ \t]*,?[ \t]*\x00[ \t]*(?=,)", "", s)       # "a, <lora>, b" -> "a, b"
+    s = re.sub(r"[ \t]*,?[ \t]*\x00[ \t]*", " ", s)           # trailing / leading / bare tags
+    s = re.sub(r"^[ \t]*,[ \t]*", "", s, flags=re.M)
+    s = re.sub(r"(,[ \t]*){2,}", ", ", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"[ \t]*,[ \t]*$", "", s, flags=re.M)
+    return s.strip(" \t"), loras
+
+
+def _lora_stem(name):
+    base = re.split(r"[\\/]", name or "")[-1]
+    low = base.lower()
+    for e in LORA_EXTS:
+        if low.endswith(e):
+            return base[: -len(e)]
+    return base
+
+
+def resolve_comfy_lora(name, available):
+    """Map a prompt LoRA name onto ComfyUI's lora_name list: exact, case-insensitive, without extension,
+    then by file name (stem) ignoring subfolders. None if ComfyUI doesn't have it; unknown list -> name unchanged."""
+    if available is None:
+        return name
+    avail = [a for a in available if a]
+    if not name:
+        return None
+    if name in avail:
+        return name
+    norm = lambda x: x.replace("\\", "/").lower()
+    low = {norm(a): a for a in avail}
+    if norm(name) in low:
+        return low[norm(name)]
+    want = norm(name)
+    want_stem = norm(_lora_stem(name)) if "/" not in want else None
+    for a in avail:  # full path without extension: "sub/foo" -> "sub\\foo.safetensors"
+        na = norm(a)
+        if any(na == want + e for e in LORA_EXTS):
+            return a
+    stem = norm(_lora_stem(name))
+    for a in avail:  # by file name, any subfolder
+        if norm(_lora_stem(a)) == stem and (want_stem is not None or norm(a).endswith(want.split("/")[-1])):
+            return a
+    for a in avail:
+        if norm(_lora_stem(a)) == stem:
+            return a
+    return None
+
+
+MODEL_SOURCES = {"CheckpointLoaderSimple": 0, "CheckpointLoader": 0, "UNETLoader": 0, "UnetLoaderGGUF": 0,
+                 "UNETLoaderGGUF": 0, "LoraLoader": 0, "LoraLoaderModelOnly": 0}
+CLIP_SOURCES = {"CheckpointLoaderSimple": 1, "CheckpointLoader": 1, "LoraLoader": 1, "CLIPLoader": 0,
+                "DualCLIPLoader": 0, "TripleCLIPLoader": 0, "CLIPLoaderGGUF": 0, "DualCLIPLoaderGGUF": 0}
+
+
+def _graph_source(wf, table):
+    """The node feeding a MODEL / CLIP: the end of an existing LoRA chain if there is one, else the loader."""
+    links = {}
+    for k, n in wf.items():
+        if not isinstance(n, dict):
+            continue
+        for v in n.get("inputs", {}).values():
+            if isinstance(v, list) and len(v) == 2:
+                links.setdefault((str(v[0]), v[1]), []).append(k)
+    cands = [(k, table[n.get("class_type")]) for k, n in wf.items() if isinstance(n, dict) and n.get("class_type") in table]
+    if not cands:
+        return None
+    lora = [c for c in cands if wf[c[0]]["class_type"].startswith("Lora")]
+    if lora:  # last LoRA of the chain = one whose output doesn't feed another LoRA
+        for k, o in lora:
+            if not any(wf[d].get("class_type", "").startswith("Lora") for d in links.get((k, o), [])):
+                return [k, o]
+    base = [c for c in cands if not wf[c[0]]["class_type"].startswith("Lora")]
+    return list(base[0]) if base else list(cands[0])
+
+
+def add_comfy_loras(workflow, loras):
+    """Chain LoraLoader nodes (or LoraLoaderModelOnly when the graph has no CLIP) after the model / CLIP sources
+    and rewire everything that used them. loras: [(lora_name, model_weight, clip_weight), ...]."""
+    if not loras:
+        return workflow
+    wf = copy.deepcopy(workflow)
+    model = _graph_source(wf, MODEL_SOURCES)
+    if not model:
+        raise ValueError("the workflow has no model loader to attach LoRAs to")
+    clip = _graph_source(wf, CLIP_SOURCES)
+    nid = max([int(k) for k in wf if str(k).isdigit()] + [0]) + 100
+    m, c, new = list(model), list(clip) if clip else None, []
+    for name, mw, cw in loras:
+        k = str(nid); nid += 1
+        if c:
+            wf[k] = {"class_type": "LoraLoader", "inputs": {"lora_name": name, "strength_model": float(mw),
+                     "strength_clip": float(cw), "model": m, "clip": c}, "_meta": {"title": "LoRA (prompt)"}}
+            m, c = [k, 0], [k, 1]
+        else:
+            wf[k] = {"class_type": "LoraLoaderModelOnly", "inputs": {"lora_name": name, "strength_model": float(mw),
+                     "model": m}, "_meta": {"title": "LoRA (prompt)"}}
+            m = [k, 0]
+        new.append(k)
+    for k, n in wf.items():
+        if k in new or not isinstance(n, dict):
+            continue
+        for key, v in list(n.get("inputs", {}).items()):
+            if isinstance(v, list) and len(v) == 2:
+                if [str(v[0]), v[1]] == [str(model[0]), model[1]]:
+                    n["inputs"][key] = m
+                elif c and [str(v[0]), v[1]] == [str(clip[0]), clip[1]]:
+                    n["inputs"][key] = c
+    return wf
 
 
 def adetailer_passes(value):
@@ -541,6 +821,31 @@ class ComfyUI:
         except (BackendError, KeyError, IndexError, TypeError):
             return []
 
+    def loras(self):
+        """LoRA file names ComfyUI offers (LoraLoader lora_name); None when that can't be read."""
+        try:
+            info = _http(self.url + "/object_info/LoraLoader", timeout=10)
+            return list(info["LoraLoader"]["input"]["required"]["lora_name"][0])
+        except (BackendError, KeyError, IndexError, TypeError):
+            return None
+
+    def apply_loras(self, job, vals):
+        """Strip <lora:...> tags from the prompt; returns the resolved (name, model_w, clip_w) list."""
+        vals["prompt"], tags = extract_loras(vals.get("prompt") or "")
+        if not tags:
+            return []
+        avail = self.loras()
+        if avail is None:
+            _job_warn(job, "Couldn't read ComfyUI's LoRA list – using the prompt LoRA names as written")
+        out = []
+        for name, mw, cw in tags:
+            hit = resolve_comfy_lora(name, avail)
+            if hit:
+                out.append((hit, mw, cw))
+            else:
+                _job_warn(job, f"LoRA skipped: ComfyUI has no LoRA named '{name}' (models/loras)")
+        return out
+
     def checkpoints(self):
         return self.node_files(self.model_loader or "CheckpointLoaderSimple")
 
@@ -640,6 +945,25 @@ class ComfyUI:
         except (BackendError, KeyError, IndexError, TypeError):
             return []
 
+    def upscale_models(self):
+        """Real upscale model file names from ComfyUI UpscaleModelLoader; None when unreachable/missing."""
+        try:
+            info = _http(self.url + "/object_info/UpscaleModelLoader", timeout=10)
+            return list(info["UpscaleModelLoader"]["input"]["required"]["model_name"][0])
+        except (BackendError, KeyError, IndexError, TypeError):
+            return None
+
+    def upscalers(self, refresh=False):
+        """Upscaler list for ComfyUI: ['Latent', ...UpscaleModelLoader models] cached in _UP_CACHE."""
+        if not refresh and self.url in _UP_CACHE:
+            return list(_UP_CACHE[self.url])
+        models = self.upscale_models()
+        if models is None:
+            return list(_UP_CACHE.get(self.url) or ["Latent", "Lanczos"])
+        names = list(dict.fromkeys(["Latent"] + [m for m in models if m and m != "None"]))
+        _UP_CACHE[self.url] = names
+        return list(names)
+
     def upload_image(self, png, name="promptmaker_pose.png"):
         """POST /upload/image (multipart). Returns the name ComfyUI stored it under."""
         boundary = "----PromptMaker" + uuid.uuid4().hex
@@ -660,18 +984,51 @@ class ComfyUI:
     def generate(self, job, workflow, progress=None, cancelled=None, poll=0.7, timeout=1800):
         _before_generate()
         up = getattr(job, "upscale", None)
-        if up and up.get("image"):
-            if up.get("denoise"):
-                raise BackendError("ComfyUI supports Pure upscale only here – set denoise to 0 (or use Forge for img2img upscale)")
-            workflow = comfy_upscale_workflow(self.upload_image(up["image"], f"pm_upscale_{job.id}.png"), up.get("scale", 1.5))
         vals = job.values()
-        vals["sampler"], vals["scheduler"] = comfy_names(vals.get("sampler"), vals.get("scheduler"))
-        self.check_installed(job, vals)
         meta = getattr(job, "workflow_meta", None) or {}
-        if "{{text_encoder}}" in json.dumps(workflow) or "{{vae}}" in json.dumps(workflow):
-            self.resolve_files(job, meta)
-            vals.update(text_encoder=job.text_encoder, vae=job.vae)
-        wf = inject(workflow, vals)
+        if up and up.get("image"):
+            up_name = self.upload_image(up["image"], f"pm_upscale_{job.id}.png")
+            up_scale = up.get("scale", 1.5)
+            up_dn = float(up.get("denoise") or 0.0)
+            req_up = up.get("upscaler")
+            if _is_model_upscaler(req_up):
+                avail_up = self.upscale_models()
+                if avail_up is not None:
+                    matched = resolve_upscaler(req_up, avail_up)
+                    if matched in avail_up:
+                        req_up = matched
+                    else:
+                        _job_warn(job, f"Upscaler '{req_up}' not found in ComfyUI – using Lanczos")
+                        req_up = None
+            if up_dn <= 0.0:
+                wf = comfy_upscale_workflow(up_name, up_scale, upscaler=req_up, denoise=0.0, vals=vals)
+            else:
+                vals["sampler"], vals["scheduler"] = comfy_names(vals.get("sampler"), vals.get("scheduler"))
+                self.check_installed(job, vals)
+                if "{{text_encoder}}" in json.dumps(workflow) or "{{vae}}" in json.dumps(workflow):
+                    self.resolve_files(job, meta)
+                    vals.update(text_encoder=job.text_encoder, vae=job.vae)
+                loras = self.apply_loras(job, vals)
+                wf = comfy_upscale_workflow(up_name, up_scale, upscaler=req_up, denoise=up_dn,
+                                            vals=vals, base_workflow=workflow)
+                if loras:
+                    try:
+                        wf = add_comfy_loras(wf, loras)
+                    except ValueError as e:
+                        _job_warn(job, f"LoRAs skipped: {e}")
+        else:
+            vals["sampler"], vals["scheduler"] = comfy_names(vals.get("sampler"), vals.get("scheduler"))
+            self.check_installed(job, vals)
+            if "{{text_encoder}}" in json.dumps(workflow) or "{{vae}}" in json.dumps(workflow):
+                self.resolve_files(job, meta)
+                vals.update(text_encoder=job.text_encoder, vae=job.vae)
+            loras = self.apply_loras(job, vals)  # 6.6: <lora:name:weight> in the prompt -> LoraLoader nodes
+            wf = inject(workflow, vals)
+            if loras:
+                try:
+                    wf = add_comfy_loras(wf, loras)
+                except ValueError as e:
+                    _job_warn(job, f"LoRAs skipped: {e}")
         slg_node = meta.get("slg_node")
         if slg_node and slg_node in wf:
             slg = getattr(job, "slg", None)
@@ -1008,7 +1365,7 @@ class A1111:
             add_forge_face(p, fs["image"], fs["model"], fs.get("weight", 0.75), fs.get("stop_at", 0.9), fs.get("kind", ""))
         hr = getattr(job, "hires", None)
         if hr and not (getattr(job, "inpaint", None) or {}).get("image"):  # hires fix is txt2img only
-            p.update({"enable_hr": True, "hr_scale": float(hr.get("scale", 1.5)), "hr_upscaler": hr.get("upscaler") or "Latent",
+            p.update({"enable_hr": True, "hr_scale": float(hr.get("scale", 1.5)), "hr_upscaler": self._upscaler(hr.get("upscaler") or "Latent", "Latent"),
                       "hr_second_pass_steps": int(hr.get("steps", 0)), "denoising_strength": float(hr.get("denoise", 0.4)),
                       "hr_cfg": job.cfg, "hr_sampler_name": p["sampler_name"],
                       # Forge Neo: keep the same VAE / text encoders for the hires pass (None crashes modules_change)
@@ -1048,7 +1405,7 @@ class A1111:
         b64 = base64.b64encode(up["image"]).decode()
         if not up.get("denoise"):  # pure upscale: Extras tab
             return "/sdapi/v1/extra-single-image", {"image": b64, "upscaling_resize": float(up.get("scale", 1.5)),
-                                                    "upscaler_1": up.get("upscaler") or "R-ESRGAN 4x+"}
+                                                    "upscaler_1": self._upscaler(up.get("upscaler") or "R-ESRGAN 4x+")}
         p = self.payload(job)
         for k in ("enable_hr", "hr_scale", "hr_upscaler", "hr_second_pass_steps", "hr_cfg", "hr_sampler_name",
                   "hr_additional_modules", "hr_checkpoint_name"):
@@ -1057,7 +1414,7 @@ class A1111:
         p["width"], p["height"] = scaled_size(w, h, float(up.get("scale", 1.5)))
         p.update({"init_images": [b64], "denoising_strength": float(up["denoise"]), "resize_mode": 0})
         if up.get("upscaler"):
-            p.setdefault("override_settings", {})["upscaler_for_img2img"] = up["upscaler"]
+            p.setdefault("override_settings", {})["upscaler_for_img2img"] = self._upscaler(up["upscaler"])
         return "/sdapi/v1/img2img", p
 
     def samplers(self):
@@ -1108,7 +1465,19 @@ class A1111:
                 names += [u.get(key) for u in _http(self.url + path, timeout=8) if u.get(key) and u.get(key) != "None"]
             except (BackendError, AttributeError, TypeError):
                 pass
-        return list(dict.fromkeys(names)) or ["Latent", "R-ESRGAN 4x+ Anime6B", "4x-UltraSharp"]
+        names = list(dict.fromkeys(names))
+        if names:
+            _UP_CACHE[self.url] = names
+        return names or ["Latent", "Lanczos"]
+
+    def _upscaler(self, name, fallback=None):
+        """Name as Forge knows it (fixes old 'R-ESRGAN 4x+ Anime6B'-style names); unchanged if the list can't be read."""
+        if self.url not in _UP_CACHE:
+            try:
+                self.upscalers()
+            except Exception:  # never block a generation over the name check
+                pass
+        return resolve_upscaler(name, _UP_CACHE.get(self.url), fallback)
 
     def controlnet_models(self):
         """sd-webui-controlnet / Forge: GET /controlnet/model_list (empty if the extension API isn't there)."""

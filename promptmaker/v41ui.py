@@ -319,7 +319,7 @@ class V41Pages:
         m = QMenu(self)
         for text, fn in (("🔍 View", lambda: self.gal_view()), ("🖌 Inpaint this", self.gal_inpaint),
                          ("👁 Use as reference", self.gal_reference), ("🔍 Regenerate with hires", self.gal_hires),
-                         ("⤢ Upscale…", self.gal_upscale), ("♻ Reuse prompt", self._gal_reuse)):
+                         ("⤢ Upscale…", self.gal_upscale), ("🎛 Remix", self._gal_remix), ("♻ Reuse prompt", self._gal_reuse)):
             m.addAction(tr(text), fn)
         m.exec(self.gal_list.viewport().mapToGlobal(pos))
 
@@ -408,9 +408,6 @@ class V41Pages:
         job.width, job.height = imagegen.scaled_size(w, h, scale)
         job.upscale = {"image": png, "scale": float(scale), "upscaler": upscaler or self.store.get("up_upscaler", "R-ESRGAN 4x+"),
                        "denoise": float(denoise or 0), "source": p}
-        if isinstance(backend, imagegen.ComfyUI) and job.upscale["denoise"]:
-            self.notify(tr("ComfyUI: only Pure upscale (denoise 0) is supported – switched to it"))
-            job.upscale["denoise"] = 0.0
         return self._queue(job, backend, wf, tr("Upscale queued") + f" · {job.width}×{job.height}")
 
     def _upscale_dialog(self):
@@ -419,9 +416,12 @@ class V41Pages:
             return sc, up, dn
         d = QDialog(self); d.setWindowTitle(tr("Upscale image")); v = QVBoxLayout(d)
         s = QDoubleSpinBox(); s.setRange(1.1, 4.0); s.setSingleStep(0.25); s.setValue(sc); s.setSuffix("×")
-        u = QComboBox(); u.setEditable(True); u.addItems(list(dict.fromkeys([up, "R-ESRGAN 4x+", "R-ESRGAN 4x+ Anime6B", "4x-UltraSharp", "Lanczos"])))
+        u = QComboBox(); u.setEditable(True); known = [n for ns in imagegen._UP_CACHE.values() for n in ns if not n.startswith("Latent")]
+        if known:
+            up = imagegen.resolve_upscaler(up, known)
+        u.addItems(list(dict.fromkeys([up] + (known or ["R-ESRGAN 4x+", "R-ESRGAN 4x+ Anime6B", "Lanczos"]))))
         n = QDoubleSpinBox(); n.setRange(0.0, 1.0); n.setSingleStep(0.05); n.setValue(dn)
-        pure = QCheckBox(tr("Pure upscale (no redraw, Extras tab)")); pure.toggled.connect(lambda on: n.setEnabled(not on))
+        pure = QCheckBox(tr("Pure upscale (no redraw)")); pure.toggled.connect(lambda on: n.setEnabled(not on))
         v.addLayout(hrow(label("Scale"), s, label("Upscaler"), u, None))
         v.addLayout(hrow(label("Denoise"), n, label("0.2–0.35 adds detail, keeps the picture", "hint"), None)); v.addWidget(pure)
         v.addLayout(hrow(None, button("Cancel", d.reject, "ghost"), button("⤢ Upscale", d.accept, "primary")))
